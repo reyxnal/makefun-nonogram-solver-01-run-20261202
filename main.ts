@@ -1,15 +1,9 @@
-// Nonogram solver: exact automaton-DP line solving with queue propagation,
-// belief-propagation guided batch decisions, probing with closure reasons,
-// and CDCL search (1-UIP clause learning, VSIDS activity, Luby restarts).
-// Work is budgeted by counting line-solve units, never by the clock, so two
-// runs write identical bytes.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Deterministic work budget, in line-solve units, shared across the set.
 const TOTAL_BUDGET = 1000000;
 let used = 0;
 let budget = TOTAL_BUDGET;
@@ -21,10 +15,6 @@ function luby(i) {
   return luby(i - (1 << (k - 1)) + 1);
 }
 
-// Automaton for one clue list. States: A_j (j = 0..k) means "block j is next,
-// previous cell empty or start"; B_{j,t} means "inside block j, t cells placed".
-// A_j -0-> A_j, A_j -1-> B_{j,1}; B_{j,t} -1-> B_{j,t+1} (t < len),
-// B_{j,len} -0-> A_{j+1}. Accept: A_k, or B_{k-1,len} at the edge.
 function buildAuto(blocks) {
   const k = blocks.length;
   const idB = [];
@@ -73,14 +63,12 @@ function makeSolver(p) {
   const NL = H + W;
   const inq = new Uint8Array(NL);
   const queue = new Int32Array(NL);
-  // Marginal cache: per line, log placement count and per-cell P(filled).
   const rowLogZ = new Float64Array(H).fill(0);
   const colLogZ = new Float64Array(W).fill(0);
   const rowP = Array.from({ length: H }, () => new Float64Array(W));
   const colP = Array.from({ length: W }, () => new Float64Array(H));
   const rowDirty = new Uint8Array(H).fill(1);
   const colDirty = new Uint8Array(W).fill(1);
-  // Trail state for CDCL search.
   const g = new Int8Array(W * H).fill(-1);
   const trail = new Int32Array(W * H);
   let trailLen = 0;
@@ -88,7 +76,6 @@ function makeSolver(p) {
   const reasonAnts = new Array(W * H).fill(null);
   let curLevel = 0;
 
-  // Deterministic PRNG for decision jitter across restarts/phases.
   let rngState = 1, attemptNo = 0;
   function rnd() {
     rngState |= 0; rngState = rngState + 0x6D2B79F5 | 0;
@@ -101,7 +88,6 @@ function makeSolver(p) {
     rngState = (seedBase + a * 99991 + 12345) | 0;
   }
 
-  // Forward reachable-state pass shared by the exact solver and the counter.
   function forward(auto, n) {
     const { S, n0, n1, acc } = auto;
     seen.fill(0, 0, S);
@@ -123,8 +109,6 @@ function makeSolver(p) {
     return false;
   }
 
-  // Exact line solver over vals[0..n): out[i] = value forced in every valid
-  // placement, -1 when both occur. False on contradiction.
   function solveLine(auto, n) {
     used++;
     if (used > budget) throw new OutOfBudget();
@@ -154,8 +138,6 @@ function makeSolver(p) {
     return true;
   }
 
-  // Counting pass over vals[0..n): log placement count and per-cell P(filled)
-  // under uniform placements. Assumes the line is feasible.
   function countLine(auto, n, pOut) {
     used += 2;
     if (used > budget) throw new OutOfBudget();
@@ -213,9 +195,6 @@ function makeSolver(p) {
     return logZ;
   }
 
-  // Weighted counting pass for belief propagation: mw[i] is the incoming
-  // P(cell i filled) message from the crossing line. Writes this line's
-  // outgoing message per cell into msgOut.
   function countWeighted(auto, n, mw, msgOut) {
     used += 2;
     if (used > budget) throw new OutOfBudget();
@@ -271,8 +250,6 @@ function makeSolver(p) {
     }
   }
 
-  // Belief-propagation messages: mr/mc hold P(filled) messages from each
-  // cell's row/column factor. Heuristic only.
   const mr = new Float64Array(W * H).fill(0.5);
   const mc = new Float64Array(W * H).fill(0.5);
   const mw = new Float64Array(maxN);
@@ -365,9 +342,6 @@ function makeSolver(p) {
     }
   }
 
-  // Learned-clause database with two watched literals per clause. A literal
-  // is encoded idx*2+need; a clause is the disjunction of its literals
-  // (g[idx] === need), i.e. the negation of a forbidden assignment set.
   const clauses = [];
   const watchers = Array.from({ length: W * H * 2 }, () => []);
   const vsids = new Float64Array(W * H);
@@ -386,8 +360,6 @@ function makeSolver(p) {
     watchers[lits[1]].push(id);
     return id;
   }
-  // Periodically drop the weakest half of learned clauses (highest LBD,
-  // then longest), rebuilding watcher lists. Deterministic.
   function reduceClauses() {
     if (clauses.length < 4000) return;
     const order = clauses.map((c, i) => i).sort((a, b) =>
@@ -403,9 +375,6 @@ function makeSolver(p) {
       watchers[clauses[i].lits[clauses[i].w1]].push(i);
     }
   }
-  // Propagate learned clauses over trail assignments from clausePtr.
-  // Returns a conflict clause id, or -1. Unit assignments collect their
-  // cells' lines into seedLines.
   function propagateClauses(seedLines) {
     while (clausePtr < trailLen) {
       const idx = trail[clausePtr++];
@@ -445,8 +414,6 @@ function makeSolver(p) {
     }
     return -1;
   }
-  // Line propagation and clause propagation to a joint fixpoint. Returns
-  // {line} or {clause} on conflict, else null.
   function propagateAll(seed) {
     let seeds = seed;
     while (true) {
@@ -459,8 +426,6 @@ function makeSolver(p) {
       seeds = seedLines;
     }
   }
-  // 1-UIP conflict analysis: resolve the conflict clause with reason
-  // clauses until one current-level literal remains.
   function analyze(conflictLits) {
     const byIdx = new Map();
     for (const l of conflictLits) byIdx.set(litIdx(l), l);
@@ -481,9 +446,6 @@ function makeSolver(p) {
     return [...byIdx.values()];
   }
 
-  // Propagate the trail grid from seeded lines (all when seed is null).
-  // Returns the conflict line, or -1. Forced cells record the line's
-  // assigned cells as antecedents.
   function propagateTrail(seed) {
     let qh = 0, qt = 0;
     const push = L => { if (!inq[L]) { inq[L] = 1; queue[qt++ % NL] = L; } };
@@ -510,8 +472,6 @@ function makeSolver(p) {
     return -1;
   }
 
-  // Propagation on a probe-branch copy, recording branch-local reasons.
-  // Returns the conflict line, or -1.
   function propagateCopy(g2, seed, reasons, changed) {
     let qh = 0, qt = 0;
     const push = L => { if (!inq[L]) { inq[L] = 1; queue[qt++ % NL] = L; } };
@@ -539,9 +499,6 @@ function makeSolver(p) {
     return -1;
   }
 
-  // Expand branch cells through branch reasons to cells assigned in the main
-  // grid (the probed cell x excluded): sound antecedents for a probing
-  // deduction. Memoized per branch in assignment order.
   function branchClosures(reasons, changed, x) {
     const cache = new Map();
     for (const idx of changed) {
@@ -580,8 +537,6 @@ function makeSolver(p) {
     return cells;
   }
 
-  // Probing over candidate cells (queue-based). Deductions are assigned on
-  // the trail with branch-closure antecedents. Returns a conflict line or -1.
   const probeInq = new Uint8Array(W * H);
   function probeTrail(seedCells, expand) {
     const queueP = [];
@@ -682,13 +637,8 @@ function makeSolver(p) {
     return t > 0 ? a / t : 0.5;
   }
 
-  // CDCL decision: activity (VSIDS-style) combined with BP belief in the
-  // loose phase and exact marginals in the endgame; saved phase breaks
-  // near-ties in value choice.
   let decisionsSinceBP = 999;
   let probeMark = 0;
-  // Returns a batch of [cell, value] decisions for one level: confident
-  // cells together in the loose phase, a single cell in the endgame.
   function decide() {
     let unk = 0;
     for (let i = 0; i < g.length; i++) if (g[i] === -1) unk++;
@@ -757,7 +707,6 @@ function makeSolver(p) {
           if (lv === curLevel) uip = l;
           else if (lv > backLevel) backLevel = lv;
         }
-        // Watch the UIP literal and the highest-level other literal.
         learned.sort((a, b) => (a === uip ? -1 : b === uip ? 1 : levelOf[litIdx(b)] - levelOf[litIdx(a)]));
         if (learned.length > 1) addClause(learned);
         if (conflicts % 500 === 0) reduceClauses();
@@ -804,8 +753,6 @@ function makeSolver(p) {
       }
       const batch = decide();
       if (!batch.length) return g.slice();
-      // Probe each batch cell first: a contradiction under one value turns
-      // the decision into an implication with a closure reason.
       let probed = false;
       const seeds = [];
       for (const [cell, val] of batch.slice(0, 4)) {
@@ -877,7 +824,6 @@ function solvePuzzle(p, cap, salt) {
     if (e instanceof OutOfBudget) return fallback;
     throw e;
   }
-  // One CDCL search with internal Luby restarts over the full budget.
   budget = deadline;
   const solver = makeSolver(p);
   solver.setAttempt(1, W * 1000 + H + (salt || 0) * 7919);
@@ -903,10 +849,6 @@ function gridText(g, W, H) {
 const ids = readdirSync(IN).sort();
 const puzzles = ids.map(id => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'puzzle.txt'), 'utf8')) }));
 const results = new Map();
-// Budget shares weighted by area^1.5 (larger puzzles are harder). The
-// first phase spends half the budget; later phases split the leftover
-// among still-unsolved puzzles with a fresh search seed, so one hard
-// puzzle cannot starve the rest.
 const weight = p => Math.pow(p.W * p.H, 1.5);
 let pending = puzzles.slice();
 for (let phase = 0; phase < 4 && pending.length; phase++) {
