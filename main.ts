@@ -4,7 +4,7 @@ import { join } from 'node:path';
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const TOTAL_BUDGET = 1000000;
+const TOTAL_BUDGET = 2000000;
 let used = 0;
 let budget = TOTAL_BUDGET;
 class OutOfBudget extends Error {}
@@ -63,12 +63,6 @@ function makeSolver(p) {
   const NL = H + W;
   const inq = new Uint8Array(NL);
   const queue = new Int32Array(NL);
-  const rowLogZ = new Float64Array(H).fill(0);
-  const colLogZ = new Float64Array(W).fill(0);
-  const rowP = Array.from({ length: H }, () => new Float64Array(W));
-  const colP = Array.from({ length: W }, () => new Float64Array(H));
-  const rowDirty = new Uint8Array(H).fill(1);
-  const colDirty = new Uint8Array(W).fill(1);
   const g = new Int8Array(W * H).fill(-1);
   const trail = new Int32Array(W * H);
   let trailLen = 0;
@@ -76,37 +70,46 @@ function makeSolver(p) {
   const reasonAnts = new Array(W * H).fill(null);
   let curLevel = 0;
 
-  let rngState = 1, attemptNo = 0;
+  let rngState = 1, attemptNo = 0, attemptSalt = 0;
   function rnd() {
     rngState |= 0; rngState = rngState + 0x6D2B79F5 | 0;
     let t = Math.imul(rngState ^ rngState >>> 15, 1 | rngState);
     t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
     return ((t ^ t >>> 14) >>> 0) / 4294967296;
   }
-  function setAttempt(a, seedBase) {
+  function setAttempt(a, seedBase, salt) {
     attemptNo = a;
+    attemptSalt = salt || 0;
     rngState = (seedBase + a * 99991 + 12345) | 0;
   }
 
-  function forward(auto, n) {
+  function forwardInto(auto, n, actArr, actCntArr) {
     const { S, n0, n1, acc } = auto;
     seen.fill(0, 0, S);
-    act[0] = 0; actCnt[0] = 1;
+    actArr[0] = 0; actCntArr[0] = 1;
     for (let i = 0; i < n; i++) {
       const v = vals[i], base = i * S, nb = (i + 1) * S, stamp = i + 2;
       let cnt = 0;
-      const c = actCnt[i];
+      const c = actCntArr[i];
       for (let a = 0; a < c; a++) {
-        const s = act[base + a];
-        if (v !== 1) { const t = n0[s]; if (t >= 0 && seen[t] !== stamp) { seen[t] = stamp; act[nb + cnt++] = t; } }
-        if (v !== 0) { const t = n1[s]; if (t >= 0 && seen[t] !== stamp) { seen[t] = stamp; act[nb + cnt++] = t; } }
+        const s = actArr[base + a];
+        if (v !== 1) { const t = n0[s]; if (t >= 0 && seen[t] !== stamp) { seen[t] = stamp; actArr[nb + cnt++] = t; } }
+        if (v !== 0) { const t = n1[s]; if (t >= 0 && seen[t] !== stamp) { seen[t] = stamp; actArr[nb + cnt++] = t; } }
       }
-      actCnt[i + 1] = cnt;
+      actCntArr[i + 1] = cnt;
       if (cnt === 0) return false;
     }
     const lb = n * S;
-    for (let a = 0; a < actCnt[n]; a++) if (acc[act[lb + a]]) return true;
+    for (let a = 0; a < actCntArr[n]; a++) if (acc[actArr[lb + a]]) return true;
     return false;
+  }
+  function forward(auto, n) { return forwardInto(auto, n, act, actCnt); }
+  const lineVer = new Int32Array(NL);
+  const actCache = Array.from({ length: NL }, () => ({ act: new Int32Array((maxN + 1) * maxS), actCnt: new Int32Array(maxN + 1), ver: -1 }));
+  function lineAct(auto, n, L) {
+    const c = actCache[L];
+    if (c.ver !== lineVer[L]) { forwardInto(auto, n, c.act, c.actCnt); c.ver = lineVer[L]; }
+    return c;
   }
 
   function solveLine(auto, n) {
@@ -138,115 +141,59 @@ function makeSolver(p) {
     return true;
   }
 
-  function countLine(auto, n, pOut) {
+  function countWeighted(auto, n, mw, msgOut, L) {
     used += 2;
     if (used > budget) throw new OutOfBudget();
-    forward(auto, n);
-    const { S, n0, n1, acc } = auto;
-    F[0] = 1;
-    let logZ = 0;
+    const ca = lineAct(auto, n, L);
+    const act = ca.act, actCnt = ca.actCnt;
+    const S = auto.S, n0 = auto.n0, n1 = auto.n1, acc = auto.acc;
+    const Fv = F, Bv = B, vv = vals;
+    Fv[0] = 1;
     for (let i = 0; i < n; i++) {
-      const v = vals[i], base = i * S, nb = (i + 1) * S;
-      for (let a = 0; a < actCnt[i + 1]; a++) F[nb + act[nb + a]] = 0;
-      for (let a = 0; a < actCnt[i]; a++) {
-        const s = act[base + a], f = F[base + s];
-        if (f === 0) continue;
-        if (v !== 1) { const t = n0[s]; if (t >= 0) F[nb + t] += f; }
-        if (v !== 0) { const t = n1[s]; if (t >= 0) F[nb + t] += f; }
-      }
+      const v = vv[i], base = i * S, nb = base + S;
+      const ci1 = actCnt[i + 1];
+      for (let a = 0; a < ci1; a++) Fv[nb + act[nb + a]] = 0;
+      const w1 = v === 1 ? 1 : v === 0 ? 0 : mw[i];
+      const w0 = 1 - w1;
+      const has0 = w0 > 0, has1 = w1 > 0;
       let sum = 0;
-      for (let a = 0; a < actCnt[i + 1]; a++) sum += F[nb + act[nb + a]];
-      if (sum > 0) {
-        logZ += Math.log(sum);
+      const ci = actCnt[i];
+      for (let a = 0; a < ci; a++) {
+        const s = act[base + a], f = Fv[base + s];
+        if (has0) { const t = n0[s]; if (t >= 0) { const add = f * w0; Fv[nb + t] += add; sum += add; } }
+        if (has1) { const t = n1[s]; if (t >= 0) { const add = f * w1; Fv[nb + t] += add; sum += add; } }
+      }
+      if (sum > 0 && (sum < 1e-100 || (i & 15) === 15)) {
         const inv = 1 / sum;
-        for (let a = 0; a < actCnt[i + 1]; a++) F[nb + act[nb + a]] *= inv;
+        for (let a = 0; a < ci1; a++) Fv[nb + act[nb + a]] *= inv;
       }
     }
     const lb = n * S;
-    let accMass = 0;
-    for (let a = 0; a < actCnt[n]; a++) { const s = act[lb + a]; if (acc[s]) accMass += F[lb + s]; }
-    logZ += Math.log(accMass);
-    for (let a = 0; a < actCnt[n]; a++) { const s = act[lb + a]; B[lb + s] = acc[s] ? 1 : 0; }
+    const cn = actCnt[n];
+    for (let a = 0; a < cn; a++) { const s = act[lb + a]; Bv[lb + s] = acc[s] ? 1 : 0; }
     for (let i = n - 1; i >= 0; i--) {
-      const v = vals[i], base = i * S, nb = (i + 1) * S;
-      let sum = 0;
-      for (let a = 0; a < actCnt[i]; a++) {
-        const s = act[base + a];
-        let b = 0;
-        if (v !== 1) { const t = n0[s]; if (t >= 0) b += B[nb + t]; }
-        if (v !== 0) { const t = n1[s]; if (t >= 0) b += B[nb + t]; }
-        B[base + s] = b; sum += b;
-      }
-      if (sum > 0) { const inv = 1 / sum; for (let a = 0; a < actCnt[i]; a++) B[base + act[base + a]] *= inv; }
-    }
-    for (let i = 0; i < n; i++) {
-      if (vals[i] !== -1) { pOut[i] = vals[i]; continue; }
-      const base = i * S, nb = (i + 1) * S;
-      let w0 = 0, w1 = 0;
-      for (let a = 0; a < actCnt[i]; a++) {
-        const s = act[base + a], f = F[base + s];
-        if (f === 0) continue;
-        const t0 = n0[s]; if (t0 >= 0) w0 += f * B[nb + t0];
-        const t1 = n1[s]; if (t1 >= 0) w1 += f * B[nb + t1];
-      }
-      const tot = w0 + w1;
-      pOut[i] = tot > 0 ? w1 / tot : 0.5;
-    }
-    return logZ;
-  }
-
-  function countWeighted(auto, n, mw, msgOut) {
-    used += 2;
-    if (used > budget) throw new OutOfBudget();
-    forward(auto, n);
-    const { S, n0, n1, acc } = auto;
-    F[0] = 1;
-    for (let i = 0; i < n; i++) {
-      const v = vals[i], base = i * S, nb = (i + 1) * S;
-      for (let a = 0; a < actCnt[i + 1]; a++) F[nb + act[nb + a]] = 0;
+      const v = vv[i], base = i * S, nb = base + S;
       const w1 = v === 1 ? 1 : v === 0 ? 0 : mw[i];
       const w0 = 1 - w1;
-      for (let a = 0; a < actCnt[i]; a++) {
-        const s = act[base + a], f = F[base + s];
-        if (f === 0) continue;
-        if (w0 > 0) { const t = n0[s]; if (t >= 0) F[nb + t] += f * w0; }
-        if (w1 > 0) { const t = n1[s]; if (t >= 0) F[nb + t] += f * w1; }
-      }
-      let sum = 0;
-      for (let a = 0; a < actCnt[i + 1]; a++) sum += F[nb + act[nb + a]];
-      if (sum > 0) {
-        const inv = 1 / sum;
-        for (let a = 0; a < actCnt[i + 1]; a++) F[nb + act[nb + a]] *= inv;
-      }
-    }
-    const lb = n * S;
-    for (let a = 0; a < actCnt[n]; a++) { const s = act[lb + a]; B[lb + s] = acc[s] ? 1 : 0; }
-    for (let i = n - 1; i >= 0; i--) {
-      const v = vals[i], base = i * S, nb = (i + 1) * S;
-      const w1 = v === 1 ? 1 : v === 0 ? 0 : mw[i];
-      const w0 = 1 - w1;
-      let sum = 0;
-      for (let a = 0; a < actCnt[i]; a++) {
+      const has0 = w0 > 0, has1 = w1 > 0;
+      let sum = 0, mw0 = 0, mw1 = 0;
+      const ci = actCnt[i];
+      for (let a = 0; a < ci; a++) {
         const s = act[base + a];
         let b = 0;
-        if (w0 > 0) { const t = n0[s]; if (t >= 0) b += w0 * B[nb + t]; }
-        if (w1 > 0) { const t = n1[s]; if (t >= 0) b += w1 * B[nb + t]; }
-        B[base + s] = b; sum += b;
+        const t0 = n0[s], t1 = n1[s];
+        if (has0 && t0 >= 0) b += w0 * Bv[nb + t0];
+        if (has1 && t1 >= 0) b += w1 * Bv[nb + t1];
+        Bv[base + s] = b; sum += b;
+        if (v === -1) {
+          const f = Fv[base + s];
+          if (t0 >= 0) mw0 += f * Bv[nb + t0];
+          if (t1 >= 0) mw1 += f * Bv[nb + t1];
+        }
       }
-      if (sum > 0) { const inv = 1 / sum; for (let a = 0; a < actCnt[i]; a++) B[base + act[base + a]] *= inv; }
-    }
-    for (let i = 0; i < n; i++) {
-      if (vals[i] !== -1) { msgOut[i] = vals[i]; continue; }
-      const base = i * S, nb = (i + 1) * S;
-      let w0 = 0, w1 = 0;
-      for (let a = 0; a < actCnt[i]; a++) {
-        const s = act[base + a], f = F[base + s];
-        if (f === 0) continue;
-        const t0 = n0[s]; if (t0 >= 0) w0 += f * B[nb + t0];
-        const t1 = n1[s]; if (t1 >= 0) w1 += f * B[nb + t1];
-      }
-      const tot = w0 + w1;
-      msgOut[i] = tot > 0 ? w1 / tot : 0.5;
+      if (sum > 0 && (sum < 1e-100 || (i & 15) === 0)) { const inv = 1 / sum; for (let a = 0; a < ci; a++) Bv[base + act[base + a]] *= inv; }
+      if (v !== -1) msgOut[i] = v;
+      else { const tot = mw0 + mw1; msgOut[i] = tot > 0 ? mw1 / tot : 0.5; }
     }
   }
 
@@ -259,27 +206,33 @@ function makeSolver(p) {
   const bpRowDirty = new Uint8Array(H);
   const bpColDirty = new Uint8Array(W);
   let bpFull = 1;
-  function resetMessages() { mr.fill(0.5); mc.fill(0.5); bpFull = 1; }
-  function runBP() {
+  function resetMessages(jitterAmp) {
+    if (jitterAmp > 0) {
+      for (let i = 0; i < mr.length; i++) { mr[i] = 0.5 + (rnd() - 0.5) * jitterAmp; mc[i] = 0.5 + (rnd() - 0.5) * jitterAmp; }
+    } else { mr.fill(0.5); mc.fill(0.5); }
+    bpFull = 1;
+  }
+  function runBP(rounds, mark, damp, tol) {
+    rounds = rounds || 8; mark = mark || 0.01; damp = damp === undefined ? 0.5 : damp; tol = tol || 0.01;
     if (bpFull) { rowBP.fill(1); colBP.fill(1); bpFull = 0; }
     else {
       for (let r = 0; r < H; r++) if (bpRowDirty[r]) rowBP[r] = 1;
       for (let c = 0; c < W; c++) if (bpColDirty[c]) colBP[c] = 1;
     }
     bpRowDirty.fill(0); bpColDirty.fill(0);
-    for (let round = 0; round < 25; round++) {
-      let any = false;
+    for (let round = 0; round < rounds; round++) {
+      let any = false, maxChange = 0;
       for (let r = 0; r < H; r++) {
         if (!rowBP[r]) continue;
         rowBP[r] = 0; any = true;
         loadLine(g, r);
         for (let c = 0; c < W; c++) mw[c] = mc[r * W + c];
-        countWeighted(rowAuto[r], W, mw, msgOut);
+        countWeighted(rowAuto[r], W, mw, msgOut, r);
         for (let c = 0; c < W; c++) {
           const idx = r * W + c;
           if (g[idx] !== -1) { mr[idx] = g[idx]; continue; }
-          const nv = mr[idx] * 0.3 + msgOut[c] * 0.7;
-          if (Math.abs(nv - mr[idx]) > 0.0001) colBP[c] = 1;
+          const nv = mr[idx] * damp + msgOut[c] * (1 - damp);
+          const chg = Math.abs(nv - mr[idx]); if (chg > maxChange) maxChange = chg; if (chg > mark) colBP[c] = 1;
           mr[idx] = nv;
         }
       }
@@ -288,16 +241,16 @@ function makeSolver(p) {
         colBP[c] = 0; any = true;
         loadLine(g, H + c);
         for (let r = 0; r < H; r++) mw[r] = mr[r * W + c];
-        countWeighted(colAuto[c], H, mw, msgOut);
+        countWeighted(colAuto[c], H, mw, msgOut, H + c);
         for (let r = 0; r < H; r++) {
           const idx = r * W + c;
           if (g[idx] !== -1) { mc[idx] = g[idx]; continue; }
-          const nv = mc[idx] * 0.3 + msgOut[r] * 0.7;
-          if (Math.abs(nv - mc[idx]) > 0.0001) rowBP[r] = 1;
+          const nv = mc[idx] * damp + msgOut[r] * (1 - damp);
+          const chg = Math.abs(nv - mc[idx]); if (chg > maxChange) maxChange = chg; if (chg > mark) rowBP[r] = 1;
           mc[idx] = nv;
         }
       }
-      if (!any) break;
+      if (!any || maxChange < tol) break;
     }
   }
   function belief(idx) {
@@ -314,10 +267,10 @@ function makeSolver(p) {
   }
   function lineCell(L, i) { return L < H ? L * W + i : i * W + (L - H); }
   function markDirty(idx) {
-    rowDirty[(idx / W) | 0] = 1;
-    colDirty[idx % W] = 1;
     bpRowDirty[(idx / W) | 0] = 1;
     bpColDirty[idx % W] = 1;
+    lineVer[(idx / W) | 0]++;
+    lineVer[H + (idx % W)]++;
   }
   function seedOf(idx) { const r = (idx / W) | 0, c = idx % W; return [r, H + c]; }
 
@@ -332,6 +285,7 @@ function makeSolver(p) {
     markDirty(idx);
   }
   function undo(mark) {
+    if (probeMark > mark) probeMark = mark;
     while (trailLen > mark) {
       const idx = trail[--trailLen];
       phase[idx] = g[idx];
@@ -426,6 +380,47 @@ function makeSolver(p) {
       seeds = seedLines;
     }
   }
+  const minSeen = new Int32Array(W * H);
+  const minVisited = new Int32Array(W * H);
+  const minMemo = new Int8Array(W * H);
+  const minMemoStamp = new Int32Array(W * H);
+  let minStamp = 0;
+  function minimizeLearned(learned, uip) {
+    if (learned.length <= 2) return learned;
+    minStamp++;
+    const stamp = minStamp;
+    for (const l of learned) minSeen[litIdx(l)] = stamp;
+    function redundant(idx) {
+      minStamp++;
+      const vstamp = minStamp;
+      const stack = [idx];
+      let visits = 0;
+      while (stack.length) {
+        const x = stack.pop();
+        if (minVisited[x] === vstamp) continue;
+        minVisited[x] = vstamp;
+        if ((++visits & 31) === 0) { used++; if (used > budget) throw new OutOfBudget(); }
+        if (minMemoStamp[x] === stamp) { if (!minMemo[x]) return false; continue; }
+        if (minSeen[x] === stamp || levelOf[x] === 0) continue;
+        const ants = reasonAnts[x];
+        if (!ants) return false;
+        for (const a of ants) stack.push(a);
+      }
+      return true;
+    }
+    const out = [];
+    for (const l of learned) {
+      if (l === uip) { out.push(l); continue; }
+      const idx = litIdx(l);
+      minSeen[idx] = 0;
+      const r = redundant(idx);
+      minMemoStamp[idx] = stamp; minMemo[idx] = r ? 1 : 0;
+      if (r) continue;
+      minSeen[idx] = stamp;
+      out.push(l);
+    }
+    return out;
+  }
   function analyze(conflictLits) {
     const byIdx = new Map();
     for (const l of conflictLits) byIdx.set(litIdx(l), l);
@@ -490,7 +485,7 @@ function makeSolver(p) {
           }
           const idx = lineCell(L, i);
           g2[idx] = out[i];
-          reasons.set(idx, ants);
+          reasons.list.push(ants);
           changed.push(idx);
           push(L < H ? H + i : i);
         }
@@ -499,36 +494,56 @@ function makeSolver(p) {
     return -1;
   }
 
+  const closureMark = new Int32Array(W * H);
+  const closurePos = new Int32Array(W * H);
+  const closurePosStamp = new Int32Array(W * H);
+  let closureStamp = 0;
   function branchClosures(reasons, changed, x) {
-    const cache = new Map();
-    for (const idx of changed) {
+    closureStamp++;
+    const stamp = closureStamp;
+    for (let ci = 0; ci < changed.length; ci++) { closurePos[changed[ci]] = ci; closurePosStamp[changed[ci]] = stamp; }
+    const cache = new Array(changed.length);
+    for (let ci = 0; ci < changed.length; ci++) {
+      const idx = changed[ci];
       used++;
       if (used > budget) throw new OutOfBudget();
-      const set = new Set();
-      const ants = reasons.get(idx);
+      closureStamp++;
+      const list = [];
+      const ants = reasons.list[ci];
       if (ants) for (const a of ants) {
         if (a === x) continue;
-        if (g[a] !== -1) set.add(a);
-        else {
-          const sub = cache.get(a);
-          if (sub) for (const s of sub) set.add(s);
+        if (g[a] !== -1) { if (closureMark[a] !== closureStamp) { closureMark[a] = closureStamp; list.push(a); } }
+        else if (closurePosStamp[a] === stamp) {
+          const sub = cache[closurePos[a]];
+          if (sub) for (const s of sub) if (closureMark[s] !== closureStamp) { closureMark[s] = closureStamp; list.push(s); }
         }
       }
-      cache.set(idx, [...set]);
+      cache[ci] = list;
     }
-    return cache;
+    return { cache, stamp };
   }
-  function closureOfCells(cells, cache, x) {
-    const set = new Set();
+  function closureList(cc, idx) {
+    return closurePosStamp[idx] === cc.stamp ? cc.cache[closurePos[idx]] : null;
+  }
+  function closureOfCells(cells, cc, x) {
+    closureStamp++;
+    const list = [];
     for (const c of cells) {
       if (c === x) continue;
-      if (g[c] !== -1) set.add(c);
-      else {
-        const sub = cache.get(c);
-        if (sub) for (const s of sub) set.add(s);
+      if (g[c] !== -1) { if (closureMark[c] !== closureStamp) { closureMark[c] = closureStamp; list.push(c); } }
+      else if (closurePosStamp[c] === cc.stamp) {
+        const sub = cc.cache[closurePos[c]];
+        if (sub) for (const s of sub) if (closureMark[s] !== closureStamp) { closureMark[s] = closureStamp; list.push(s); }
       }
     }
-    return [...set];
+    return list;
+  }
+  function unionAnts(a, b) {
+    closureStamp++;
+    const list = [];
+    if (a) for (const s of a) if (closureMark[s] !== closureStamp) { closureMark[s] = closureStamp; list.push(s); }
+    if (b) for (const s of b) if (closureMark[s] !== closureStamp) { closureMark[s] = closureStamp; list.push(s); }
+    return list;
   }
   function assignedInLine(grid, L) {
     const n = L < H ? W : H;
@@ -558,7 +573,7 @@ function makeSolver(p) {
       for (const v of [1, 0]) {
         const g2 = g.slice();
         g2[x] = v;
-        const reasons = new Map();
+        const reasons = { list: [] };
         const changed = [];
         const cl = propagateCopy(g2, seedOf(x), reasons, changed);
         if (cl >= 0) {
@@ -579,15 +594,14 @@ function makeSolver(p) {
       }
       const [a, b] = branches;
       const cacheA = branchClosures(a.reasons, a.changed, x);
+      const aLists = a.changed.map(idx => closureList(cacheA, idx));
       const cacheB = branchClosures(b.reasons, b.changed, x);
       const seeds = [];
       const applied = [];
-      for (const idx of a.changed) {
+      for (let ci = 0; ci < a.changed.length; ci++) {
+        const idx = a.changed[ci];
         if (g[idx] === -1 && b.g2[idx] === a.g2[idx]) {
-          const ants = [...new Set([
-            ...(cacheA.get(idx) || []),
-            ...(cacheB.get(idx) || []),
-          ])];
+          const ants = unionAnts(aLists[ci], closureList(cacheB, idx));
           assign(idx, a.g2[idx], ants);
           seeds.push(...seedOf(idx));
           applied.push(idx);
@@ -616,57 +630,44 @@ function makeSolver(p) {
     return cells;
   }
 
-  function refreshMarginals() {
-    for (let r = 0; r < H; r++) if (rowDirty[r]) {
-      loadLine(g, r);
-      rowLogZ[r] = countLine(rowAuto[r], W, rowP[r]);
-      rowDirty[r] = 0;
-    }
-    for (let c = 0; c < W; c++) if (colDirty[c]) {
-      loadLine(g, H + c);
-      colLogZ[c] = countLine(colAuto[c], H, colP[c]);
-      colDirty[c] = 0;
-    }
-  }
-
-  function combinedP(idx) {
-    const r = (idx / W) | 0, c = idx % W;
-    const pr = rowP[r][c], pc = colP[c][r];
-    const a = pr * pc, b = (1 - pr) * (1 - pc);
-    const t = a + b;
-    return t > 0 ? a / t : 0.5;
-  }
-
   let decisionsSinceBP = 999;
   let probeMark = 0;
+  let lastMaxBias = 0;
   function decide() {
     let unk = 0;
     for (let i = 0; i < g.length; i++) if (g[i] === -1) unk++;
     const scored = [];
-    if (unk > 500) {
-      if (decisionsSinceBP >= 20) { runBP(); decisionsSinceBP = 0; }
+    if (unk > 1400) {
+      if (decisionsSinceBP >= 2) { runBP(); decisionsSinceBP = 0; }
+      lastMaxBias = 0;
       for (let i = 0; i < g.length; i++) {
         if (g[i] !== -1) continue;
         const b = belief(i);
-        let score = vsids[i] + 10 * Math.abs(b - 0.5);
+        const bias = Math.abs(b - 0.5);
+        if (bias > lastMaxBias) lastMaxBias = bias;
+        let score = vsids[i] + 10 * bias;
         if (attemptNo > 0) score *= 0.9 + 0.2 * rnd();
-        scored.push([score, i, Math.abs(b - 0.5) < 0.05 ? phase[i] : b >= 0.5 ? 1 : 0, Math.abs(b - 0.5)]);
+        scored.push([score, i, bias < 0.05 ? phase[i] : b >= 0.5 ? 1 : 0, bias]);
       }
       decisionsSinceBP++;
       scored.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
       const batch = [];
       for (const s of scored) {
-        if (batch.length && (s[3] <= 0.49 || batch.length >= 32)) break;
+        if (batch.length && (s[3] < 0.499 || batch.length >= 4)) break;
         batch.push([s[1], s[2]]);
       }
       return batch;
     }
-    refreshMarginals();
+    runBP(30, 0.002, 0.4, 0.002);
+    const ru = new Int32Array(H), cu = new Int32Array(W);
+    for (let r = 0; r < H; r++) for (let c = 0; c < W; c++) if (g[r * W + c] === -1) { ru[r]++; cu[c]++; }
     let best = -1, bestScore = -1, bestVal = 0;
+    lastMaxBias = 0;
     for (let i = 0; i < g.length; i++) {
       if (g[i] !== -1) continue;
-      const p = combinedP(i);
-      let score = vsids[i] + 10 * Math.abs(p - 0.5);
+      const p = belief(i);
+      if (Math.abs(p - 0.5) > lastMaxBias) lastMaxBias = Math.abs(p - 0.5);
+      let score = vsids[i] + 10 * Math.abs(p - 0.5) + 24 / (1 + Math.min(ru[(i / W) | 0], cu[i % W]));
       if (attemptNo > 0) score *= 0.9 + 0.2 * rnd();
       if (score > bestScore) {
         bestScore = score; best = i;
@@ -679,7 +680,7 @@ function makeSolver(p) {
   function search() {
     const levelMark = [0];
     curLevel = 0;
-    resetMessages();
+    resetMessages(attemptSalt > 0 ? 0.2 : 0);
     let conflict = propagateAll(null);
     if (conflict) return null;
     let pcl = probeTrail(tightCells(24), false);
@@ -698,14 +699,16 @@ function makeSolver(p) {
         const conflictLits = conflict.line !== undefined
           ? assignedInLine(g, conflict.line).map(a => a * 2 + (1 - g[a]))
           : clauses[conflict.clause].lits.slice();
-        const learned = analyze(conflictLits);
-        for (const l of learned) vsids[litIdx(l)] += actInc;
+        const learnedRaw = analyze(conflictLits);
+        for (const l of learnedRaw) vsids[litIdx(l)] += actInc;
         actInc *= 1.02;
-        let uip = -1, backLevel = 0;
+        let uip = -1;
+        for (const l of learnedRaw) if (levelOf[litIdx(l)] === curLevel) uip = l;
+        const learned = minimizeLearned(learnedRaw, uip);
+        let backLevel = 0;
         for (const l of learned) {
           const lv = levelOf[litIdx(l)];
-          if (lv === curLevel) uip = l;
-          else if (lv > backLevel) backLevel = lv;
+          if (lv !== curLevel && lv > backLevel) backLevel = lv;
         }
         learned.sort((a, b) => (a === uip ? -1 : b === uip ? 1 : levelOf[litIdx(b)] - levelOf[litIdx(a)]));
         if (learned.length > 1) addClause(learned);
@@ -717,52 +720,48 @@ function makeSolver(p) {
         const ants = learned.filter(l => l !== uip).map(l => litIdx(l));
         assign(litIdx(uip), litNeed(uip), ants);
         conflict = propagateAll(seedOf(litIdx(uip)));
-        if (conflicts - conflictsAtRestart >= 100 * luby(restartIdx + 1)) {
+        if (conflicts - conflictsAtRestart >= 1000000000 * luby(restartIdx + 1)) {
           restartIdx++;
           conflictsAtRestart = conflicts;
           undo(levelMark[1] !== undefined ? levelMark[1] : trailLen);
           levelMark.length = 1;
           curLevel = 0;
           clausePtr = 0;
-          resetMessages();
+          resetMessages(Math.min(0.3, 0.05 * restartIdx));
           decisionsSinceBP = 999;
           conflict = propagateAll([]);
           if (conflict) return null;
         }
         continue;
       }
-      if (unk > 500 && decisions - lastProbeDec >= 20) {
+      if (unk > 1400 && decisions - lastProbeDec >= 20) {
         lastProbeDec = decisions;
         pcl = probeTrail(tightCells(16), false);
         if (pcl >= 0) { conflict = { line: pcl }; continue; }
         conflict = propagateAll([]);
         continue;
       }
-      if (unk <= 500 && probeMark < trailLen) {
-        const seed = tightCells(24);
-        for (let t = probeMark; t < trailLen; t++) {
-          const idx = trail[t], r = (idx / W) | 0, c = idx % W;
-          for (let cc = 0; cc < W; cc++) if (g[r * W + cc] === -1) seed.push(r * W + cc);
-          for (let rr = 0; rr < H; rr++) if (g[rr * W + c] === -1) seed.push(rr * W + c);
-        }
-        pcl = probeTrail(seed, true);
+      if (unk <= 2000 && trailLen - probeMark >= 30) {
+        const before = trailLen;
+        pcl = probeTrail(tightCells(999), false);
         probeMark = trailLen;
         if (pcl >= 0) { conflict = { line: pcl }; continue; }
         conflict = propagateAll([]);
-        continue;
+        if (conflict) continue;
+        if (trailLen > before) continue;
       }
       const batch = decide();
       if (!batch.length) return g.slice();
       let probed = false;
       const seeds = [];
-      for (const [cell, val] of batch.slice(0, 4)) {
+      for (const [cell, val] of lastMaxBias >= 0.499 ? [] : batch.slice(0, 4)) {
         if (g[cell] !== -1) continue;
         const branches = [];
         let forced = -1, forcedAnts = null;
         for (const v of [val, 1 - val]) {
           const g2 = g.slice();
           g2[cell] = v;
-          const reasons = new Map();
+          const reasons = { list: [] };
           const changed = [];
           const cl = propagateCopy(g2, seedOf(cell), reasons, changed);
           if (cl >= 0) {
@@ -779,13 +778,12 @@ function makeSolver(p) {
         } else {
           const [a, b] = branches;
           const cacheA = branchClosures(a.reasons, a.changed, cell);
+          const aLists = a.changed.map(idx => closureList(cacheA, idx));
           const cacheB = branchClosures(b.reasons, b.changed, cell);
-          for (const idx of a.changed) {
+          for (let ci = 0; ci < a.changed.length; ci++) {
+            const idx = a.changed[ci];
             if (g[idx] === -1 && b.g2[idx] === a.g2[idx]) {
-              const ants = [...new Set([
-                ...(cacheA.get(idx) || []),
-                ...(cacheB.get(idx) || []),
-              ])];
+              const ants = unionAnts(aLists[ci], closureList(cacheB, idx));
               assign(idx, a.g2[idx], ants);
               seeds.push(...seedOf(idx));
               probed = true;
@@ -807,7 +805,61 @@ function makeSolver(p) {
     }
   }
 
-  return { search, setAttempt, grid: () => g.slice(), propagateRoot: () => propagateTrail(null) };
+  function searchBP(accurate) {
+    curLevel = 0;
+    resetMessages(0.2);
+    if (propagateTrail(null) >= 0) return null;
+    if (probeTrail(tightCells(24), false) >= 0) return null;
+    const frames = [];
+    let framesSinceProbe = 0;
+    function backtrack() {
+      while (frames.length) {
+        const f = frames[frames.length - 1];
+        undo(f.mark);
+        if (!f.flipped) {
+          f.flipped = true;
+          assign(f.cell, 1 - f.val, null);
+          if (propagateTrail(seedOf(f.cell)) < 0) return true;
+        } else frames.pop();
+      }
+      return false;
+    }
+    while (true) {
+      let unk = 0;
+      for (let i = 0; i < g.length; i++) if (g[i] === -1) unk++;
+      if (unk === 0) return g.slice();
+      if (accurate) runBP(16, 0.002, 0.4, 0.002); else if (unk <= 1400) runBP(30, 0.002, 0.4, 0.002); else runBP();
+      let maxBias = 0, maxCell = -1, maxVal = 0;
+      const cands = [];
+      for (let i = 0; i < g.length; i++) {
+        if (g[i] !== -1) continue;
+        const b = belief(i);
+        const bias = Math.abs(b - 0.5);
+        if (maxCell === -1 || bias > maxBias) { maxBias = bias; maxCell = i; maxVal = b >= 0.5 ? 1 : 0; }
+        if (bias >= 0.499) cands.push([bias, i, b >= 0.5 ? 1 : 0]);
+      }
+      cands.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+      if (unk <= 2000 && framesSinceProbe >= 10 || (!cands.length && framesSinceProbe >= 40)) {
+        const before = trailLen;
+        const pcl = probeTrail(tightCells(999), false);
+        framesSinceProbe = 0;
+        if (pcl >= 0) { if (!backtrack()) return null; continue; }
+        if (trailLen > before) continue;
+      }
+      const batch = cands.length ? cands.slice(0, accurate || unk <= 1400 ? 1 : 4) : [[maxBias, maxCell, maxVal]];
+      let conflicted = false;
+      for (const [, cell, val] of batch) {
+        if (g[cell] !== -1) continue;
+        frames.push({ cell, val, mark: trailLen, flipped: false });
+        framesSinceProbe++;
+        assign(cell, val, null);
+        if (propagateTrail(seedOf(cell)) >= 0) { conflicted = true; break; }
+      }
+      if (conflicted && !backtrack()) return null;
+    }
+  }
+
+  return { search, searchBP, setAttempt, grid: () => g.slice(), propagateRoot: () => propagateTrail(null) };
 }
 
 function solvePuzzle(p, cap, salt) {
@@ -826,9 +878,9 @@ function solvePuzzle(p, cap, salt) {
   }
   budget = deadline;
   const solver = makeSolver(p);
-  solver.setAttempt(1, W * 1000 + H + (salt || 0) * 7919);
+  solver.setAttempt(1, W * 1000 + H + (salt || 0) * 7919, salt || 0);
   try {
-    const r = solver.search();
+    const r = (salt || 0) === 2 ? solver.searchBP(true) : ((salt || 0) === 1 || ((salt || 0) === 0 && W * H <= 2600)) ? solver.searchBP(false) : solver.search();
     if (r) return r;
   } catch (e) {
     if (!(e instanceof OutOfBudget)) throw e;
@@ -851,14 +903,24 @@ const puzzles = ids.map(id => ({ id, p: parsePuzzle(readFileSync(join(IN, id, 'p
 const results = new Map();
 const weight = p => Math.pow(p.W * p.H, 1.5);
 let pending = puzzles.slice();
+const cumFrac = [0.5, 0.62, 0.92, 1.0];
 for (let phase = 0; phase < 4 && pending.length; phase++) {
   const remaining = TOTAL_BUDGET - used;
   if (remaining <= 0) break;
-  const phaseBudget = phase === 0 ? Math.floor(remaining / 2) : remaining;
-  const wsum = pending.reduce((a, x) => a + weight(x.p), 0);
+  const phaseBudget = Math.min(remaining, Math.max(1, Math.floor(TOTAL_BUDGET * cumFrac[phase]) - used));
+  if (phase > 0) {
+    const unkOf = id => { const g = results.get(id); let u = 0; if (g) for (let i = 0; i < g.length; i++) if (g[i] === -1) u++; return u; };
+    pending.sort((a, b) => unkOf(a.id) - unkOf(b.id));
+  }
+  if (phase === 0) pending.sort((a, b) => { const ta = a.p.W * a.p.H > 2600 ? 1 : 0, tb = b.p.W * b.p.H > 2600 ? 1 : 0; return ta - tb || (ta ? weight(b.p) - weight(a.p) : weight(a.p) - weight(b.p)); });
+  const roundCapMax = [360000, 400000, 600000, 800000][phase];
+  const roundStart = used;
   const still = [];
-  for (const { id, p } of pending) {
-    const cap = Math.max(1, Math.floor((phaseBudget * weight(p)) / Math.max(1, wsum)));
+  const share = Math.max(1, Math.floor(phaseBudget / pending.length));
+  for (let pi = 0; pi < pending.length; pi++) {
+    const { id, p } = pending[pi];
+    const reserve = phase < 2 ? share * (pending.length - pi - 1) : 0;
+    const cap = Math.min(roundCapMax, Math.max(1, phaseBudget - (used - roundStart) - reserve));
     const g = solvePuzzle(p, Math.min(cap, TOTAL_BUDGET - used), phase);
     let unk = 0;
     for (let i = 0; i < g.length; i++) if (g[i] === -1) unk++;
